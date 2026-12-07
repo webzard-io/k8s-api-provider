@@ -282,84 +282,112 @@ export class KubeApi<T extends UnstructuredList> {
   public async listWatch(
     options: KubeApiListWatchOptions<T> = {}
   ): Promise<StopWatchHandler> {
-    const {
-      namespace,
-      query,
-      onResponse,
-      onEvent,
-      signal,
-      retryFlag = false,
-    } = options;
+    const { namespace, query, signal, retryFlag = false } = options;
     const url = this.getUrl({ namespace });
     const watchUrl = this.watchWsBasePath
       ? this.getUrl({ namespace }, undefined, true)
       : url;
-    // stop also covers watches created by later retries, even in-flight ones
+
+    // One session for the whole list-watch; retries reuse it instead of
+    // recursing, and stop() aborts whatever request is in flight
+    const controller = new AbortController();
+    const abortWithCaller = () => controller.abort();
+    if (signal?.aborted) {
+      controller.abort();
+    } else {
+      signal?.addEventListener('abort', abortWithCaller, { once: true });
+    }
     let stopped = false;
     let stopCurrent: StopWatchHandler = () => {};
+    const isStopped = () => stopped || controller.signal.aborted;
     const stop = () => {
       stopped = true;
+      // The listener is `{ once: true }`, so this only matters when the
+      // session ends without the signal aborting
+      signal?.removeEventListener('abort', abortWithCaller);
+      controller.abort();
       this.resetRetryState();
       stopCurrent();
     };
-    const untilStopped =
-      <A extends unknown[]>(callback?: (...args: A) => void) =>
-      (...args: A) => {
-        if (!stopped) {
-          callback?.(...args);
-        }
-      };
-    // Retries keep the signal, and an in-flight retry reports nothing after stop
-    const retry = () =>
-      this.listWatch({
-        ...options,
-        onResponse: untilStopped(onResponse),
-        onEvent: untilStopped(onEvent),
-        retryFlag: true,
-      });
-    const scheduleRetry = () => {
-      if (stopped || signal?.aborted) {
-        return;
+    // Wrapped once, so nothing is reported after stop
+    const onResponse = (response: T, event?: WatchEvent) => {
+      if (!isStopped()) {
+        options.onResponse?.(response, event);
       }
-      this.retryFunc(async () => {
-        if (stopped || signal?.aborted) {
+    };
+    const onEvent = (event: WatchEvent) => {
+      if (!isStopped()) {
+        options.onEvent?.(event);
+      }
+    };
+
+    const attempt = async (isRetry: boolean): Promise<void> => {
+      let stopWatch: StopWatchHandler | undefined;
+      try {
+        const response = await this.list({
+          namespace,
+          query,
+          fetchOptions: {
+            timeout: this.kubeApiTimeout,
+            signal: controller.signal,
+          },
+        });
+        if (isStopped()) {
           return;
         }
-        const next = await retry();
-        if (stopped) {
-          next();
-        } else {
-          stopCurrent = next;
+        stopWatch = await this.watch(
+          watchUrl,
+          response,
+          onResponse,
+          onEvent,
+          relist,
+          controller.signal
+        );
+        if (isStopped()) {
+          stopWatch();
+          return;
+        }
+        stopCurrent = stopWatch;
+        onResponse(response);
+      } catch (error) {
+        // onResponse may throw after the watch is up; don't leak or duplicate it
+        if (stopWatch) {
+          stopWatch();
+          if (stopCurrent === stopWatch) {
+            stopCurrent = () => {};
+          }
+        }
+        if (!isRetry) {
+          throw error;
+        }
+        // A rejected retry would silently end the retries
+        scheduleRetry();
+      }
+    };
+    const scheduleRetry = () => {
+      if (isStopped()) {
+        return;
+      }
+      this.retryFunc(() => {
+        if (!isStopped()) {
+          void attempt(true);
         }
       });
     };
+    // A broken server watch relists in this session; the new watch is tracked
+    // in stopCurrent, so the broken one is left with nothing to stop
+    const relist = async (): Promise<StopWatchHandler> => {
+      await attempt(true);
+      return () => {};
+    };
 
     try {
-      const response = await this.list({
-        namespace,
-        query,
-        fetchOptions: { timeout: this.kubeApiTimeout, signal },
-      });
-      stopCurrent = await this.watch(
-        watchUrl,
-        response,
-        onResponse,
-        onEvent,
-        retry,
-        signal
-      );
-      onResponse?.(response);
+      await attempt(retryFlag);
     } catch (error) {
-      // onResponse may throw after the watch is up; don't leak or duplicate it
-      stopCurrent();
-      stopCurrent = () => {};
-      if (!retryFlag) {
-        throw error;
-      }
-      // A rejected retry would silently end the retry chain
-      scheduleRetry();
+      // No watch will be returned, so the session is over
+      signal?.removeEventListener('abort', abortWithCaller);
+      throw error;
     }
-
     return stop;
   }
 
@@ -461,6 +489,12 @@ export class KubeApi<T extends UnstructuredList> {
       // 抛错后调用方拿不到 stop 函数，必须在这里停掉 sdk 监听，否则它会变成孤儿继续写 store
       stopSdkWatch();
       throw error;
+    }
+    // A cached discovery result skips the signal check; don't open a watch
+    // for a list-watch that was stopped meanwhile
+    if (signal?.aborted) {
+      stopSdkWatch();
+      return () => {};
     }
     const verbs = resource?.verbs || [];
     const supportServerWatch = verbs.includes('watch');
