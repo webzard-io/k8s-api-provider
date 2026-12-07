@@ -226,7 +226,11 @@ export class GlobalStore {
       if (!event) {
         return;
       }
-      await this.processItem(event.object);
+      try {
+        await this.processItem(event.object);
+      } catch (error) {
+        console.error(error);
+      }
       // A newer response may have been stored while processItem ran
       if (isStale() || seq !== storedSeq) {
         return;
