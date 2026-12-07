@@ -245,6 +245,28 @@ describe('KubeApi.listWatch session', () => {
     expect(mockedKy.get).toHaveBeenCalledTimes(1);
   });
 
+  it('stops the watch when onResponse throws after the watch is up', async () => {
+    mockedKy.get.mockImplementation((url: string) => {
+      if (url.endsWith('/namespaces')) {
+        return jsonResponse(nsList);
+      }
+      return jsonResponse(discovery(['list']));
+    });
+    mockedKy.post.mockImplementation(() => jsonResponse(ns('created')));
+
+    const onResponse = jest.fn(() => {
+      throw new Error('render boom');
+    });
+    const api = makeApi('/session-onresponse-throw');
+
+    await expect(api.listWatch({ onResponse })).rejects.toThrow('render boom');
+
+    // The sdk watch of the failed attempt must not deliver anything
+    const sdk = new KubeSdk({ basePath: '/session-onresponse-throw' }, []);
+    await sdk.createyYaml([ns('created')]);
+    expect(onResponse).toHaveBeenCalledTimes(1);
+  });
+
   it('aborts the server watch stream when stopped', async () => {
     const reader = { read: jest.fn(() => new Promise(() => undefined)) };
     let watchSignal: AbortSignal | undefined;
