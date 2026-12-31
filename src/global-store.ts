@@ -8,8 +8,14 @@ import {
 } from './kube-api';
 import { IProviderPlugin } from './plugin';
 import { genResourceId } from './utils/gen-resource-id';
+import { ObjectEventTracker } from './utils/object-event-tracker';
 
 export enum RequestMode {
+  /**
+   * Skip the stored list and start a new list-watch. A watch started by an
+   * earlier request of the same resource keeps running next to the new one
+   * until `destroy()`, and both write the store.
+   */
   NetworkOnly = 'network-only',
 }
 
@@ -45,6 +51,23 @@ export interface GlobalStoreInitParams {
 export interface CancelQueriesParams {
   queryKeys?: string[];
 }
+
+const DESTROYED_REASON = 'GlobalStore has been destroyed';
+
+function createCancelledError() {
+  const error = new Error('GlobalStore query has been cancelled');
+  error.name = 'AbortError';
+  return error;
+}
+
+interface PendingRequest {
+  resource: string;
+  meta?: MetaQuery;
+  promise: Promise<unknown>;
+  /** Abort and reject the request, drop it from the cache, stop its watch */
+  abandon: (reason: unknown) => void;
+}
+
 export class GlobalStore {
   private _apiUrl = '';
   private watchWsApiUrl?: string;
@@ -52,15 +75,16 @@ export class GlobalStore {
   fieldManager?: string;
 
   private _isDestroyed = false;
+  /**
+   * Bumped by `init()` and `destroy()`; responses of requests from an older
+   * generation are dropped, e.g. after `init()` points the store at another
+   * cluster.
+   */
+  private generation = 0;
   private store = new Map<string, UnstructuredList>();
-  private requestsCache: Array<{
-    resource: string;
-    meta?: MetaQuery;
-    promise: Promise<unknown>;
-  }> = [];
+  private requestsCache: PendingRequest[] = [];
   private subscribers = new Map<string, ((data: WatchEvent) => void)[]>();
-  private stopWatchHandlers = new Map<string, StopWatchHandler>();
-  private cancelControllers = new Map<string, AbortController>();
+  private stopWatchHandlers = new Set<StopWatchHandler>();
   private _kubeApiTimeout?: false | number;
   private kubeApiFactory: KubeApiFactory;
 
@@ -95,7 +119,7 @@ export class GlobalStore {
 
   get<T = UnstructuredList>(resource: string, meta?: MetaQuery): Promise<T> {
     if (this._isDestroyed) {
-      return Promise.reject('GlobalStore has been destroyed');
+      return Promise.reject(DESTROYED_REASON);
     }
 
     if (this.store.has(resource) && meta?.mode !== RequestMode.NetworkOnly) {
@@ -118,75 +142,149 @@ export class GlobalStore {
       return cacheRequest.promise as Promise<T>;
     }
 
-    const promise = new Promise<T>((resolve, reject) => {
-      const kubeApi = this.kubeApiFactory({
+    const generation = this.generation;
+    // Aborted once the request is given up before resolving (failed, cancelled
+    // or destroyed): the next get() starts a new one
+    const controller = new AbortController();
+    /** Nothing of this request may reach the store or subscribers anymore */
+    const isDropped = () =>
+      controller.signal.aborted || generation !== this.generation;
+    let resolve!: (value: T) => void;
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+
+    let resolved = false;
+    let stopWatch: StopWatchHandler | undefined;
+    const abandon = (reason: unknown) => {
+      if (resolved || controller.signal.aborted) {
+        return;
+      }
+      controller.abort();
+      if (stopWatch) {
+        stopWatch();
+        this.stopWatchHandlers.delete(stopWatch);
+      }
+      this.removeCacheRequest(promise);
+      reject(reason);
+    };
+    // cache the promise
+    this.requestsCache.push({ resource, meta, promise, abandon });
+
+    let responseSeq = 0;
+    let storedSeq = 0;
+    let eventTracker = new ObjectEventTracker();
+    let pendingList: UnstructuredList | undefined;
+    const onResponse = async (res: UnstructuredList, event?: WatchEvent) => {
+      if (isDropped()) {
+        return;
+      }
+      /**
+       * A relist starts a new watch even when the request stays alive. Its
+       * membership takes effect before plugins finish processing the list.
+       */
+      if (!event) {
+        eventTracker = new ObjectEventTracker();
+        pendingList = res;
+      }
+      const tracker = eventTracker;
+      const isObsolete = () => isDropped() || tracker !== eventTracker;
+      const seq = ++responseSeq;
+      const trackedEvent = event && tracker.begin(event, seq);
+      if (event && !trackedEvent) {
+        return;
+      }
+
+      try {
+        let processedRes: UnstructuredList;
+        try {
+          processedRes = await this.processList(res);
+        } catch (error) {
+          if (isObsolete()) {
+            return;
+          }
+          if (resolved) {
+            // Keep the previous snapshot and drop the event: plugins run
+            // processItem inside processData, so there is no partial result to
+            // store, and the next response reprocesses the whole list
+            console.error(error);
+          } else {
+            // Otherwise the pending promise would block later get() calls
+            abandon(error);
+          }
+          return;
+        }
+        // Plugins may await other resources; the store can change meanwhile
+        if (isObsolete()) {
+          return;
+        }
+
+        // Checked before resolving, so get() never returns a list the store
+        // refused
+        if (
+          trackedEvent &&
+          !trackedEvent.canStore(pendingList ?? this.store.get(resource))
+        ) {
+          return;
+        }
+        if (!resolved) {
+          resolved = true;
+          resolve(processedRes as unknown as T);
+          this.removeCacheRequest(promise);
+        }
+
+        // Each response is a full snapshot and a newer one can finish processing
+        // first; an older one must not overwrite it. The newer snapshot already
+        // includes this event, so the event is still notified below
+        if (seq > storedSeq) {
+          storedSeq = seq;
+          pendingList = undefined;
+          this.store.set(resource, processedRes);
+        }
+        if (!event) {
+          return;
+        }
+        try {
+          await this.processItem(event.object);
+        } catch (error) {
+          console.error(error);
+        }
+        if (!isObsolete() && trackedEvent?.claimNotify()) {
+          this.notify(resource, event);
+        }
+      } finally {
+        trackedEvent?.end();
+      }
+    };
+
+    try {
+      this.kubeApiFactory({
         basePath: this._apiUrl,
         watchWsBasePath: this.watchWsApiUrl,
         objectConstructor: getObjectConstructor(resource, meta),
         kubeApiTimeout: this.kubeApiTimeout,
-      });
-      const controller = new AbortController();
-      const { signal } = controller;
-      this.cancelControllers.set(resource, controller);
-      let resolved = false;
-      kubeApi
+      })
         .listWatch({
           namespace: meta?.namespace,
-          onResponse: async (res, event) => {
-            if (this._isDestroyed) {
-              console.error('GlobalStore has been destroyed');
-              return;
-            }
-
-            const processedRes = await this.processList(res);
-            if (!resolved) {
-              resolve(processedRes as unknown as T);
-              resolved = true;
-            }
-
-            let shouldUpdateStore = true;
-            if (event?.type === 'MODIFIED') {
-              // 防止因为竞态问题，导致数据已经被删除了，但是又一次被添加回去
-              const existingResource = this.store.get(resource);
-              const isObjectExist = existingResource?.items.some(
-                (item: Unstructured) =>
-                  item.metadata?.name === event.object.metadata?.name &&
-                  item.metadata?.namespace === event.object.metadata?.namespace
-              );
-              shouldUpdateStore = !!isObjectExist;
-            }
-
-            if (shouldUpdateStore) {
-              this.store.set(resource, processedRes);
-              if (event) {
-                await this.processItem(event.object);
-                this.notify(resource, event);
-              }
-            }
-            // TODO: if the request onResponse is timeout, the cache request will not be removed
-            this.removeCacheRequest(promise);
-          },
-          signal,
+          onResponse,
+          signal: controller.signal,
         })
         .then(stop => {
-          if (this._isDestroyed) {
+          if (isDropped()) {
             stop?.();
             return;
           }
-          this.stopWatchHandlers.set(resource, stop);
+          stopWatch = stop;
+          this.stopWatchHandlers.add(stop);
         })
-        .catch(e => {
-          this.removeCacheRequest(promise);
-          reject(e);
-        });
-    });
+        .catch(abandon);
+    } catch (error) {
+      // A custom kubeApiFactory can throw synchronously
+      abandon(error);
+    }
 
-    // cache the promise
-    this.requestsCache.push({
-      resource,
-      meta,
-      promise,
-    });
     return promise;
   }
 
@@ -238,8 +336,6 @@ export class GlobalStore {
     this._isDestroyed = false;
     this.store = new Map();
     this.subscribers = new Map();
-    this.stopWatchHandlers = new Map();
-    this.cancelControllers = new Map();
     this._apiUrl = apiUrl;
     this.watchWsApiUrl = watchWsApiUrl;
     this.prefix = prefix;
@@ -292,30 +388,33 @@ export class GlobalStore {
   }
 
   destroy() {
+    this.generation++;
     this._isDestroyed = true;
-    this.store.clear();
-    this.subscribers.clear();
-    for (const stopWatch of this.stopWatchHandlers.values()) {
+    // Pending requests must not be handed to get() calls after the next init()
+    const pendingRequests = this.requestsCache;
+    this.requestsCache = [];
+    for (const request of pendingRequests) {
+      request.abandon(DESTROYED_REASON);
+    }
+    for (const stopWatch of this.stopWatchHandlers) {
       stopWatch?.();
     }
     this.stopWatchHandlers.clear();
-    this.cancelControllers.clear();
+    this.store.clear();
+    this.subscribers.clear();
   }
 
+  /**
+   * Abort in-flight requests with an `AbortError`; the next `get()` starts a
+   * new request. Watches of settled requests keep running until `destroy()`.
+   */
   cancelQueries(params?: CancelQueriesParams) {
-    if (params?.queryKeys) {
-      for (const queryKey of params.queryKeys) {
-        const controller = this.cancelControllers.get(queryKey);
-        if (controller) {
-          controller.abort();
-          this.cancelControllers.delete(queryKey);
-        }
-      }
-      return;
+    const cancelled = this.requestsCache.filter(
+      request =>
+        !params?.queryKeys || params.queryKeys.includes(request.resource)
+    );
+    for (const request of cancelled) {
+      request.abandon(createCancelledError());
     }
-    for (const controller of this.cancelControllers.values()) {
-      controller.abort();
-    }
-    this.cancelControllers.clear();
   }
 }

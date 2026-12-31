@@ -111,6 +111,23 @@ export type WatchEvent = {
   object: Unstructured;
 };
 
+/** Only heartbeats and usable object events prove the watch is healthy. */
+function parseWatchEvent(message: string): WatchEvent {
+  const event: WatchEvent | null = JSON.parse(message);
+  if (event?.type === 'PING') {
+    return event;
+  }
+  if (
+    (event?.type === 'ADDED' ||
+      event?.type === 'MODIFIED' ||
+      event?.type === 'DELETED') &&
+    event.object?.metadata?.name
+  ) {
+    return event;
+  }
+  throw new Error('Invalid watch event');
+}
+
 function createKubeApiURL({
   resourceBasePath,
   namespace,
@@ -171,6 +188,49 @@ type KubeAPIEvent = {
     items: Unstructured[];
   };
 };
+
+/** Only handle transport cancellations; callbacks can throw their own AbortError. */
+function ignoreRequestAbort(signal: AbortSignal) {
+  return (error: unknown) => {
+    if (
+      signal.aborted &&
+      (error === signal.reason ||
+        (error instanceof Error && error.name === 'AbortError'))
+    ) {
+      return undefined;
+    }
+    throw error;
+  };
+}
+
+/**
+ * How long a watch connection has to stay up to count as healthy when it
+ * delivers no data, see `trackWatchHealth`.
+ */
+const STABLE_WATCH_MS = 10_000;
+
+/**
+ * A watch connection is healthy once it delivers data or stays up for
+ * `STABLE_WATCH_MS`; only then does the retry backoff start over. Resetting it
+ * on connect would retry a stream that closes right away every second.
+ */
+function trackWatchHealth(markHealthy: () => void) {
+  let connectedAt: number | undefined;
+  return {
+    connected() {
+      connectedAt = Date.now();
+    },
+    received: markHealthy,
+    disconnected() {
+      if (
+        connectedAt !== undefined &&
+        Date.now() - connectedAt >= STABLE_WATCH_MS
+      ) {
+        markHealthy();
+      }
+    },
+  };
+}
 
 const event = mitt<KubeAPIEvent>();
 
@@ -237,8 +297,8 @@ export class KubeApi<T extends UnstructuredList> {
   private namespace?: string;
   resource: string;
   private maxTimeout = Math.pow(2, 10) * 1000;
-  private retryTimes = 0;
-  private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  /** `resetRetryState()` handlers of the running list-watch sessions */
+  private sessions = new Set<() => void>();
   private apiVersionResourceCache: ApiVersionResourceCache;
   private kubeApiTimeout?: false | number;
 
@@ -256,10 +316,13 @@ export class KubeApi<T extends UnstructuredList> {
     this.kubeApiTimeout = kubeApiTimeout ?? false;
   }
 
+  /**
+   * Restart the backoff of every list-watch session of this instance that is
+   * recovering from a failure, and run its scheduled retry right away, e.g.
+   * when the network is back. Sessions with a healthy watch are untouched.
+   */
   public resetRetryState() {
-    this.retryTimes = 0;
-    clearTimeout(this.retryTimer);
-    this.retryTimer = undefined;
+    this.sessions.forEach(resetBackoff => resetBackoff());
   }
 
   public async list({
@@ -279,78 +342,150 @@ export class KubeApi<T extends UnstructuredList> {
     return res;
   }
 
-  public async listWatch({
-    namespace,
-    query,
-    onResponse,
-    onEvent,
-    signal,
-    retryFlag = false,
-  }: KubeApiListWatchOptions<T> = {}): Promise<StopWatchHandler> {
+  public async listWatch(
+    options: KubeApiListWatchOptions<T> = {}
+  ): Promise<StopWatchHandler> {
+    const { namespace, query, signal, retryFlag = false } = options;
     const url = this.getUrl({ namespace });
     const watchUrl = this.watchWsBasePath
       ? this.getUrl({ namespace }, undefined, true)
       : url;
-    let stop = () => {};
-    const response = await this.list({
-      namespace,
-      query,
-      fetchOptions: { timeout: this.kubeApiTimeout, signal },
-    }).catch(error => {
-      if (retryFlag) {
-        this.retryFunc(async () => {
-          stop = await this.listWatch({
-            namespace,
-            query,
-            onResponse,
-            onEvent,
-            retryFlag: true,
-          });
-        });
 
-        stop = () => {
-          this.resetRetryState();
-        };
-      } else {
-        throw error;
-      }
-    });
-    if (!response) {
-      return stop;
-    }
-    const stopWatch = await this.watch(
-      watchUrl,
-      response,
-      onResponse,
-      onEvent,
-      this.listWatch.bind(this, {
-        namespace,
-        query,
-        onResponse,
-        onEvent,
-        retryFlag: true,
-      }),
-      signal
-    );
-    stop = () => {
-      stopWatch?.();
+    // One session for the whole list-watch; retries reuse it instead of
+    // recursing, and stop() aborts whatever request is in flight
+    let stopped = false;
+    // One per attempt: ky never removes its abort listeners, so they would pile
+    // up on a signal that lives as long as the session
+    let controller: AbortController | undefined;
+    let stopCurrent: StopWatchHandler | undefined;
+    let retryTimes = 0;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    /** The watch works again, so the next failure backs off from 1s */
+    const markHealthy = () => {
+      retryTimes = 0;
     };
-    onResponse?.(response);
+    /** See `resetRetryState()`; does nothing while the watch is healthy */
+    const resetBackoff = () => {
+      retryTimes = 0;
+      if (retryTimer !== undefined) {
+        clearTimeout(retryTimer);
+        retry();
+      }
+    };
+    const isStopped = () => stopped;
+    const stop = () => {
+      if (stopped) {
+        return;
+      }
+      stopped = true;
+      // The listener is `{ once: true }`, so this only matters when the
+      // session ends without the signal aborting
+      signal?.removeEventListener('abort', stop);
+      controller?.abort();
+      clearTimeout(retryTimer);
+      this.sessions.delete(resetBackoff);
+      stopCurrent?.();
+    };
+    this.sessions.add(resetBackoff);
+    // The caller's abort ends the session like stop(): an established watch
+    // no longer sees the session signal, so it has to be stopped explicitly
+    if (signal?.aborted) {
+      stop();
+    } else {
+      signal?.addEventListener('abort', stop, { once: true });
+    }
+    /** Reports to the caller, but nothing after stop */
+    const deliver = (response: T, event?: WatchEvent) => {
+      if (isStopped()) {
+        return;
+      }
+      const result: unknown = options.onResponse?.(response, event);
+      // Only a synchronous throw reaches attempt() and stops the watch. An
+      // async callback is not awaited, so log its rejection instead of
+      // leaving it unhandled
+      if (result instanceof Promise) {
+        result.catch(error => console.error(error));
+      }
+      // onResponse may have stopped the session
+      if (event && !isStopped()) {
+        options.onEvent?.(event);
+      }
+    };
 
+    const attempt = async (isRetry: boolean): Promise<void> => {
+      if (isStopped()) return;
+      controller = new AbortController();
+      const { signal: attemptSignal } = controller;
+      try {
+        const response = await this.list({
+          namespace,
+          query,
+          fetchOptions: {
+            timeout: this.kubeApiTimeout,
+            signal: attemptSignal,
+          },
+        }).catch(ignoreRequestAbort(attemptSignal));
+        if (isStopped() || response === undefined) {
+          return;
+        }
+        const stopWatch = await this.watch(
+          watchUrl,
+          response,
+          deliver,
+          scheduleRetry,
+          markHealthy,
+          attemptSignal
+        );
+        if (isStopped()) {
+          stopWatch();
+          return;
+        }
+        stopCurrent = stopWatch;
+      } catch (error) {
+        if (!isRetry) {
+          // No watch will be returned, so the session is over
+          stop();
+          throw error;
+        }
+        // A rejected retry would silently end the retries
+        scheduleRetry();
+      }
+    };
+    function retry() {
+      retryTimer = undefined;
+      // Retire the SDK listener before taking the next snapshot.
+      stopCurrent?.();
+      stopCurrent = undefined;
+      void attempt(true);
+    }
+    const scheduleRetry = () => {
+      if (isStopped() || retryTimer !== undefined) {
+        return;
+      }
+      const delay = Math.min(2 ** retryTimes * 1000, this.maxTimeout);
+      retryTimes++;
+      retryTimer = setTimeout(retry, delay);
+    };
+
+    await attempt(retryFlag);
     return stop;
   }
 
   private async watch(
     url: string,
     response: T,
-    onResponse: KubeApiListWatchOptions<T>['onResponse'],
-    onEvent: KubeApiListWatchOptions<T>['onEvent'],
-    // let listwatch know it needs retry
-    retry: () => Promise<StopWatchHandler>,
-    signal?: AbortSignal
+    deliver: (response: T, event?: WatchEvent) => void,
+    scheduleRetry: () => void,
+    markHealthy: () => void,
+    signal: AbortSignal
   ): Promise<StopWatchHandler> {
-    let { items } = response as unknown as UnstructuredList;
+    let { items } = response;
     const stops: Array<() => void> = [];
+    /**
+     * SDK events can arrive during discovery. Merge them immediately, but
+     * publish nothing until setup succeeds and the watch can be stopped.
+     */
+    let pendingEvents: WatchEvent[] | undefined = [];
 
     const handleEvent = (event: Readonly<WatchEvent>, isBySdk?: boolean) => {
       if (event.type === 'PING') {
@@ -405,63 +540,78 @@ export class KubeApi<T extends UnstructuredList> {
       }
 
       if (!(exist && isBySdk)) {
-        // don't trigger the callback for same resource object when the event is triggered by sdk
-        onResponse?.(
-          {
-            ...response,
-            items,
-          },
-          event
-        );
-        onEvent?.(event);
+        if (pendingEvents) {
+          pendingEvents.push(event);
+        } else {
+          deliver({ ...response, items }, event);
+        }
       }
     };
 
     // client-side watch simulated by applyYaml
-    const stopSdkWatch = this.watchBySdk(response, handleEvent);
-    stops.push(stopSdkWatch);
+    const stopSdk = this.watchBySdk(response, handleEvent);
+    stops.push(stopSdk);
+    signal.addEventListener('abort', stopSdk, { once: true });
 
-    const retryWithCleanup = async () => {
-      stopSdkWatch();
-      return retry();
+    const stopAll = () => {
+      stops.forEach(stop => stop());
     };
 
     // server-side watch
-    let resource: APIResource;
     try {
-      resource = await this.apiVersionResourceCache.resourceByName(
-        this.resourceBasePath,
-        this.resource,
-        signal
-      );
-    } catch (error) {
-      // 抛错后调用方拿不到 stop 函数，必须在这里停掉 sdk 监听，否则它会变成孤儿继续写 store
-      stopSdkWatch();
-      throw error;
-    }
-    const verbs = resource?.verbs || [];
-    const supportServerWatch = verbs.includes('watch');
-
-    if (supportServerWatch) {
-      if (this.watchWsBasePath) {
-        stops.push(
-          this.watchByWebsocket(
-            url,
-            response,
-            handleEvent,
-            retryWithCleanup,
-            signal
-          )
-        );
-      } else {
-        stops.push(
-          this.watchByHttp(url, response, handleEvent, retryWithCleanup)
-        );
+      const resource = await this.apiVersionResourceCache
+        .resourceByName(this.resourceBasePath, this.resource, signal)
+        .catch(ignoreRequestAbort(signal));
+      // A cached discovery result skips the signal check; don't open a watch
+      // for a list-watch that was stopped meanwhile
+      if (signal.aborted) {
+        return stopAll;
       }
+      const verbs = resource?.verbs || [];
+      const supportServerWatch = verbs.includes('watch');
+
+      if (supportServerWatch) {
+        if (this.watchWsBasePath) {
+          stops.push(
+            this.watchByWebsocket(
+              url,
+              response,
+              handleEvent,
+              scheduleRetry,
+              markHealthy
+            )
+          );
+        } else {
+          stops.push(
+            this.watchByHttp(
+              url,
+              response,
+              handleEvent,
+              scheduleRetry,
+              markHealthy
+            )
+          );
+        }
+      }
+      const buffered = pendingEvents;
+      pendingEvents = undefined;
+      deliver({ ...response, items });
+      for (const event of buffered) {
+        deliver({ ...response, items }, event);
+      }
+      if (!supportServerWatch) {
+        // Nothing is left that could fail. Only after delivery: an onResponse
+        // that keeps throwing must not reset the backoff of its own retries
+        markHealthy();
+      }
+    } catch (error) {
+      // Setup and synchronous callbacks can fail before the caller gets stopAll.
+      stopAll();
+      throw error;
+    } finally {
+      signal.removeEventListener('abort', stopSdk);
     }
-    return () => {
-      stops.forEach(stop => stop());
-    };
+    return stopAll;
   }
 
   private watchBySdk(
@@ -494,9 +644,8 @@ export class KubeApi<T extends UnstructuredList> {
     url: string,
     res: T,
     handleEvent: (event: WatchEvent) => void,
-    // let listwatch know it needs retry
-    retry: () => Promise<StopWatchHandler>,
-    signal?: AbortSignal
+    scheduleRetry: () => void,
+    markHealthy: () => void
   ) {
     const { resourceVersion = '' } = (res as unknown as UnstructuredList)
       .metadata;
@@ -506,56 +655,45 @@ export class KubeApi<T extends UnstructuredList> {
         ? `${url}?resourceVersion=${resourceVersion}&watch=1`
         : `${protocol}://${location.host}/${url}?resourceVersion=${resourceVersion}&watch=1`
     );
-    let shouldCloseAfterConnected = false;
-    const abortListener = () => {
-      if (socket.readyState === socket.CONNECTING) {
-        shouldCloseAfterConnected = true;
-      }
-    };
-    const removeAbortListener = () => {
-      signal?.removeEventListener('abort', abortListener);
-    };
-    signal?.addEventListener('abort', abortListener);
-    let stopWatch: () => void = () => {
+    const health = trackWatchHealth(markHealthy);
+    let stopped = false;
+    function stop() {
+      stopped = true;
+      // A socket that is still connecting is closed once it opens
       if (socket.readyState === socket.OPEN) {
         socket.close(3001, 'KUBEAPI_MANUAL_CLOSE');
-      } else {
-        shouldCloseAfterConnected = true;
       }
-    };
-
-    function stop() {
-      stopWatch();
     }
 
     socket.addEventListener('open', () => {
-      if (shouldCloseAfterConnected) {
+      if (stopped) {
         socket.close(3001, 'KUBEAPI_MANUAL_CLOSE');
         return;
       }
-      this.resetRetryState();
+      health.connected();
       heartbeat(socket);
-      removeAbortListener();
     });
     socket.addEventListener('message', function (msg) {
-      const event = JSON.parse(msg.data) as WatchEvent;
-
-      heartbeat(socket);
-      handleEvent(event);
-    });
-    socket.addEventListener('close', evt => {
-      clearTimeout((socket as ExtendedWebsocketClient).pingTimeout);
-      if (evt.reason === 'KUBEAPI_MANUAL_CLOSE') {
+      let event: WatchEvent;
+      try {
+        event = parseWatchEvent(msg.data);
+      } catch (error) {
+        informerLog('INFORMER', 'Invalid websocket watch message:', error);
         return;
       }
-      removeAbortListener();
-      this.retryFunc(async () => {
-        stopWatch = await retry();
-      });
 
-      stopWatch = () => {
-        this.resetRetryState();
-      };
+      heartbeat(socket);
+      // PING counts too: the connection is alive
+      health.received();
+      handleEvent(event);
+    });
+    socket.addEventListener('close', () => {
+      clearTimeout((socket as ExtendedWebsocketClient).pingTimeout);
+      if (stopped) {
+        return;
+      }
+      health.disconnected();
+      scheduleRetry();
     });
 
     return stop;
@@ -565,18 +703,14 @@ export class KubeApi<T extends UnstructuredList> {
     url: string,
     res: T,
     handleEvent: (event: WatchEvent) => void,
-    // let listwatch know it needs retry
-    retry: () => Promise<StopWatchHandler>
+    scheduleRetry: () => void,
+    markHealthy: () => void
   ) {
     const { resourceVersion = '' } = (res as unknown as UnstructuredList)
       .metadata;
     const controller = new AbortController();
     const { signal } = controller;
-    let stopWatch = () => controller.abort();
-
-    function stop() {
-      stopWatch();
-    }
+    const health = trackWatchHealth(markHealthy);
 
     (async () => {
       try {
@@ -588,25 +722,22 @@ export class KubeApi<T extends UnstructuredList> {
           timeout: this.kubeApiTimeout,
           signal,
         });
+        if (signal.aborted) return;
         const stream = streamResponse.body?.getReader();
+        if (!stream) throw new Error('Missing HTTP watch response body');
+        health.connected();
         const utf8Decoder = new TextDecoder('utf-8');
         let buffer = '';
 
-        // wait for an update and prepare to read it
-        (async function readStream(): Promise<ReadableStreamDefaultReader<Uint8Array> | void> {
-          if (!stream) return Promise.reject();
-
+        // Keep read errors and aborts inside the same try block as the fetch.
+        while (!signal.aborted) {
           const { done, value } = await stream.read();
-
-          if (done) {
-            return Promise.resolve();
-          }
-
-          buffer += utf8Decoder.decode(value);
+          if (done || signal.aborted) break;
+          buffer += utf8Decoder.decode(value, { stream: true });
           const remainingBuffer = findLine(buffer, line => {
             try {
-              const event = JSON.parse(line) as WatchEvent;
-
+              const event = parseWatchEvent(line);
+              health.received();
               handleEvent(event);
             } catch (error) {
               informerLog('INFORMER', 'Error while parsing', line, '\n', error);
@@ -614,22 +745,19 @@ export class KubeApi<T extends UnstructuredList> {
           });
 
           buffer = remainingBuffer;
-
-          // continue waiting & reading the stream of updates from the server
-          return readStream();
-        })();
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } catch (err: any) {
-        if (err.name === 'AbortError') {
-          return; // ignore
         }
-
-        informerLog('INFORMER', 'watch API error:', err);
-        stopWatch = await retry();
+      } catch (error) {
+        if (signal.aborted) return;
+        informerLog('INFORMER', 'watch API error:', error);
+      }
+      // A server-side EOF also ends the watch and requires a new list.
+      if (!signal.aborted) {
+        health.disconnected();
+        scheduleRetry();
       }
     })();
 
-    return stop;
+    return () => controller.abort();
   }
 
   getUrl(
@@ -664,16 +792,6 @@ export class KubeApi<T extends UnstructuredList> {
     }
 
     return query;
-  }
-
-  private retryFunc(fn: () => void) {
-    // Exponential backoff retry
-    const timeout = Math.min(
-      Math.pow(2, this.retryTimes) * 1000,
-      this.maxTimeout
-    );
-    this.retryTimer = setTimeout(fn, timeout);
-    this.retryTimes++;
   }
 }
 
